@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Proof of Elapsed Time Consensus Lab — Verified Hardware &amp; TEE Simulator</title>
+  <meta name="description" content="Interactive zero-dependency simulator for Hyperledger Sawtooth Proof of Elapsed Time (PoET) consensus with Web Crypto ECDSA P-256 hardware attestation, attack lab, and live telemetry.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2318181b'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-family='monospace' font-size='20' font-weight='600' fill='%23ffffff'%3E%CF%84%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="poet-engine.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark" aria-hidden="true">τ</span>
+        <span>PoET Lab</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary sections">
+        <a href="#simulator">Simulator</a>
+        <a href="#security-lab">Security Lab</a>
+        <a href="#explorer">Explorer</a>
+        <a href="#telemetry">Telemetry</a>
+        <a href="#reference">Reference</a>
+      </nav>
+      <span id="crypto-mode-badge" class="crypto-badge">Web Crypto ECDSA P-256</span>
+    </div>
+  </header>
+
+  <div id="fallback-banner" class="fallback-banner hidden" role="alert">
+    <div class="container">
+      <strong>Fallback Cryptography Mode:</strong> This page is not running in a secure context (<code>https://</code> or <code>http://localhost</code>), so <code>window.crypto.subtle</code> is unavailable. Pure-JS SHA-256 and a deterministic signing shim are active so every interaction still works cleanly.
+    </div>
+  </div>
+
+  <main id="top">
+    <!-- Hero & Live Status Strip -->
+    <section class="hero">
+      <div class="container">
+        <p class="hero-eyebrow">Hyperledger Sawtooth · Trusted Execution Environment · Interactive Seminar</p>
+        <h1>Proof of Elapsed Time Consensus Lab</h1>
+        <p class="hero-lead">
+          Explore how PoET replaces Proof of Work hashing with verifiable random sleep timers enforced inside attested hardware enclaves (Intel SGX, TDX, AMD SEV-SNP). Every WaitCertificate and hardware quote is generated and verified live in your browser using ECDSA P-256.
+        </p>
+
+        <div class="kpi-strip" aria-label="Live network metrics">
+          <div class="kpi-cell">
+            <span class="kpi-label">Chain Integrity</span>
+            <span id="kpi-integrity" class="kpi-value is-valid">VALID</span>
+            <span id="kpi-integrity-sub" class="kpi-sub">All blocks &amp; certs verified</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Block Height</span>
+            <span id="kpi-height" class="kpi-value">#0</span>
+            <span id="kpi-height-sub" class="kpi-sub">Genesis anchored</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Target / Observed Avg</span>
+            <span id="kpi-block-time" class="kpi-value">5.00 s / —</span>
+            <span id="kpi-block-time-sub" class="kpi-sub">Mine blocks to measure</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Active Verified TEEs</span>
+            <span id="kpi-verified" class="kpi-value">3 / 3</span>
+            <span id="kpi-verified-sub" class="kpi-sub">CA-attested enclaves</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Quarantined Nodes</span>
+            <span id="kpi-quarantined" class="kpi-value">0</span>
+            <span id="kpi-quarantined-sub" class="kpi-sub">z-test threshold: z &gt; 3.0</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: Live PoET Consensus Simulator -->
+    <section id="simulator" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-num">01 / Consensus Engine</div>
+            <h2 class="section-title">Live PoET Consensus Simulator</h2>
+            <p class="section-desc">
+              Each participating node draws an exponential wait duration inside its enclave, bound to the latest block hash. The shortest valid, attested WaitCertificate wins the right to append the next block.
+            </p>
+          </div>
+          <div id="race-status" class="race-status">Idle — ready for next round</div>
+        </div>
+
+        <div class="controls-bar">
+          <div class="control-group">
+            <label for="target-time-slider" class="control-label">Target Block Time</label>
+            <input id="target-time-slider" type="range" min="2" max="15" step="1" value="5">
+            <span id="target-time-value" class="control-readout">5.0 s</span>
+            <div class="segmented" role="group" aria-label="Time acceleration">
+              <button id="speed-1x" type="button">1× Real-Time</button>
+              <button id="speed-4x" type="button" class="is-active">4× Demo</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <button id="btn-mine-round" type="button" class="btn btn-emerald">Mine 1 Round</button>
+            <button id="btn-auto-run" type="button" class="btn">Auto-Run</button>
+            <button id="btn-fast-10" type="button" class="btn">+10 Fast Blocks</button>
+            <button id="btn-reset" type="button" class="btn btn-danger">Reset Network</button>
+          </div>
+        </div>
+
+        <div class="formula-bar" aria-live="polite">
+          <div class="formula-item">
+            Local Mean Wait = <strong>N<sub>verified</sub> × T<sub>target</sub></strong> =
+            <span id="formula-local-mean" class="formula-eq">3 × 5.00 s = 15.00 s</span>
+          </div>
+          <div class="formula-item">
+            Expected Block Time = <strong>E[min(W<sub>1</sub>…W<sub>N</sub>)]</strong> =
+            <span id="formula-expected-time" class="formula-eq">T<sub>target</sub> = 5.00 s</span>
+          </div>
+        </div>
+
+        <div class="sim-grid">
+          <!-- Verified Hardware Node Table & Race View -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">Verified Hardware Nodes &amp; Wait-Timer Race</h3>
+              <span id="nodes-summary-badge" class="badge badge-emerald">3 attested active</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Node / Enclave</th>
+                    <th>Hardware</th>
+                    <th>Status</th>
+                    <th>Wait Timer</th>
+                    <th>Wins</th>
+                    <th>Share</th>
+                    <th>z-score</th>
+                    <th style="text-align:right;">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="nodes-table-body">
+                  <tr>
+                    <td colspan="8" class="empty-state">Initializing hardware enclaves…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <form id="add-node-form" class="add-node-bar" autocomplete="off">
+              <input id="new-node-name" type="text" placeholder="Node address (e.g. node-sgx-4)" maxlength="28" required>
+              <select id="new-node-hardware" aria-label="Hardware profile">
+                <option value="Intel SGX v2">Intel SGX v2 (Verified TEE)</option>
+                <option value="Intel TDX">Intel TDX (Verified TEE)</option>
+                <option value="AMD SEV-SNP">AMD SEV-SNP (Verified TEE)</option>
+                <option value="Unverified Commodity CPU">Unverified Commodity CPU</option>
+                <option value="Compromised TEE (Rigged RNG)">Compromised TEE (Rigged RNG 10×)</option>
+              </select>
+              <button id="btn-add-node" type="submit" class="btn btn-primary btn-sm">+ Add Node</button>
+            </form>
+          </div>
+
+          <!-- Transactions & Balances Side Panel -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">Transactions &amp; Balances</h3>
+              <span id="mempool-count-badge" class="badge">1 pending</span>
+            </div>
+            <div class="panel-body">
+              <form id="tx-form" class="tx-form" autocomplete="off">
+                <input id="tx-from" type="text" placeholder="From (e.g. account-alice)" value="account-alice" required>
+                <input id="tx-to" type="text" placeholder="To (e.g. account-bob)" value="account-bob" required>
+                <div class="tx-row-bottom">
+                  <input id="tx-amount" type="number" min="1" step="1" value="15" placeholder="Amount" required>
+                  <button id="btn-queue-tx" type="submit" class="btn btn-sm btn-primary">Queue Tx</button>
+                </div>
+              </form>
+
+              <div class="sub-heading">Pending Mempool</div>
+              <ul id="mempool-list" class="tx-list">
+                <li class="empty-state">No pending transactions.</li>
+              </ul>
+
+              <div class="sub-heading">Live Account &amp; Node Balances</div>
+              <div id="balances-list" class="balances-list">
+                <div class="empty-state">Mine a block to credit rewards (100 units/block).</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Security & Attack Lab -->
+    <section id="security-lab" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-num">02 / Adversarial Testing</div>
+            <h2 class="section-title">Interactive Security &amp; Attack Lab</h2>
+            <p class="section-desc">
+              Execute concrete attack vectors directly against the live PoET engine and observe how cryptographic attestation, hash chaining, and statistical tests respond.
+            </p>
+          </div>
+        </div>
+
+        <div class="attack-grid">
+          <!-- Attack 1 -->
+          <article class="attack-card">
+            <div class="attack-card-head">
+              <div>
+                <h3 class="attack-card-title">Attack 1 — Unverified / Rogue Hardware</h3>
+              </div>
+              <span class="badge badge-crimson">Attestation Gate</span>
+            </div>
+            <p class="attack-card-desc">
+              Injects a commodity CPU node without valid CA hardware attestation claiming an impossible <strong>0.05 s</strong> wait time and immediately runs a consensus round. Watch the gate reject the forged bid while a genuine TEE wins.
+            </p>
+            <div class="attack-controls">
+              <button id="btn-attack-rogue" type="button" class="btn btn-danger btn-sm">Inject Rogue Bid &amp; Run Round</button>
+            </div>
+            <div id="attack-1-result" class="attack-result">
+              Ready. No rogue bid tested yet.
+            </div>
+          </article>
+
+          <!-- Attack 2 -->
+          <article class="attack-card">
+            <div class="attack-card-head">
+              <div>
+                <h3 class="attack-card-title">Attack 2 — Block &amp; Certificate Tampering</h3>
+              </div>
+              <span class="badge badge-crimson">Integrity Check</span>
+            </div>
+            <p class="attack-card-desc">
+              Alters transaction data inside a mined block without re-sealing its SHA-256 hash or WaitCertificate. Chain Integrity flips to <strong>TAMPERED</strong> and the Explorer highlights exact verification failures.
+            </p>
+            <div class="attack-controls">
+              <select id="tamper-block-select" aria-label="Select block to tamper">
+                <option value="">Mine a block first</option>
+              </select>
+              <button id="btn-attack-tamper" type="button" class="btn btn-danger btn-sm">Tamper Block</button>
+              <button id="btn-restore-chain" type="button" class="btn btn-emerald btn-sm hidden">Restore Valid Chain</button>
+            </div>
+            <div id="attack-2-result" class="attack-result">
+              Ready. Select any mined block (#1+) or click Tamper Block to auto-mine and tamper.
+            </div>
+          </article>
+
+          <!-- Attack 3 -->
+          <article class="attack-card">
+            <div class="attack-card-head">
+              <div>
+                <h3 class="attack-card-title">Attack 3 — Compromised TEE (Rigged RNG) + z-test</h3>
+              </div>
+              <span class="badge badge-amber">Statistical Defense</span>
+            </div>
+            <p class="attack-card-desc">
+              Injects a CA-attested SGX node whose internal timer RNG runs <strong>10× faster</strong> (still obeying <code>minWaitMs</code>). Runs 15 fast rounds so you can watch Sawtooth's z-score cross <code>z &gt; 3.0</code> and quarantine the node automatically.
+            </p>
+            <div class="attack-controls">
+              <button id="btn-attack-rigged" type="button" class="btn btn-amber btn-sm">Inject Rigged TEE &amp; Run 15 Rounds</button>
+            </div>
+            <div id="attack-3-result" class="attack-result">
+              Ready. Monitors Sawtooth z-test: flagged when rounds ≥ 10 and z &gt; 3.0.
+            </div>
+          </article>
+
+          <!-- Attack 4 -->
+          <article class="attack-card">
+            <div class="attack-card-head">
+              <div>
+                <h3 class="attack-card-title">Attack 4 — Majority Verified Hardware Takeover</h3>
+              </div>
+              <span class="badge badge-crimson">Sybil Sweep</span>
+            </div>
+            <p class="attack-card-desc">
+              Even genuine TEEs cannot stop an adversary who buys a large share of attested hardware. Sweep attacker hardware ownership and run a 100-block Monte Carlo race.
+            </p>
+            <div class="attack-controls">
+              <label for="sybil-slider" class="control-label">Attacker TEE Share</label>
+              <input id="sybil-slider" type="range" min="10" max="75" step="5" value="35">
+              <span id="sybil-slider-value" class="control-readout">35%</span>
+              <button id="btn-attack-sybil" type="button" class="btn btn-primary btn-sm">Run 100-Block Simulation</button>
+            </div>
+            <div id="attack-4-result" class="attack-result">
+              Expected win share scales linearly with verified hardware ownership: E[win %] ≈ hardware %.
+            </div>
+            <div class="sybil-bar-wrap">
+              <div class="sybil-bar" aria-hidden="true">
+                <div id="sybil-seg-attacker" class="sybil-seg-attacker" style="width: 35%;"></div>
+                <div id="sybil-seg-honest" class="sybil-seg-honest" style="width: 65%;"></div>
+              </div>
+              <div class="sybil-legend">
+                <span id="sybil-legend-attacker">Attacker: 35% share</span>
+                <span id="sybil-legend-honest">Honest TEEs: 65% share</span>
+              </div>
+            </div>
+            <table class="energy-table" aria-label="PoET versus PoW energy comparison">
+              <thead>
+                <tr>
+                  <th>Mechanism</th>
+                  <th>Resource Spent</th>
+                  <th>Relative Energy / Block</th>
+                  <th>Sybil Gate</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>PoW</strong></td>
+                  <td>Continuous hashing</td>
+                  <td>High (kWh–MWh scale)</td>
+                  <td>Hashrate cost</td>
+                </tr>
+                <tr>
+                  <td><strong>PoET</strong></td>
+                  <td>Idle enclave sleep</td>
+                  <td>Negligible (Wh scale)</td>
+                  <td>TEE hardware + z/c-test</td>
+                </tr>
+              </tbody>
+            </table>
+          </article>
+        </div>
+
+        <!-- Live Security Event Log -->
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">Security Event Log</h3>
+            <div class="control-group">
+              <span id="log-count-badge" class="badge">0 events</span>
+              <button id="btn-clear-log" type="button" class="btn btn-xs">Clear Log</button>
+            </div>
+          </div>
+          <ul id="security-log-list" class="event-log" aria-live="polite">
+            <li class="event-row">
+              <span class="event-time">--:--:--</span>
+              <span class="badge">INFO</span>
+              <span class="event-msg">Waiting for network events…</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Blockchain Explorer & Attestation Inspector -->
+    <section id="explorer" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-num">03 / Ledger &amp; Cryptography</div>
+            <h2 class="section-title">Blockchain Explorer &amp; Attestation Inspector</h2>
+            <p class="section-desc">
+              Select any block in the strip to inspect its hash linkage, real ECDSA P-256 hardware attestation quote, WaitCertificate signature, and cryptographic verification checks.
+            </p>
+          </div>
+        </div>
+
+        <div id="block-strip" class="block-strip" role="list" aria-label="Blockchain blocks"></div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h3 id="inspector-title" class="panel-title">Block #0 — Genesis Inspector</h3>
+            <div class="control-group">
+              <span id="inspector-status-badge" class="badge badge-emerald">VALID</span>
+              <button id="btn-inspector-tamper" type="button" class="btn btn-danger btn-xs" disabled>Tamper This Block</button>
+            </div>
+          </div>
+          <div id="inspector-body" class="panel-body">
+            <div class="empty-state">Select a block above to inspect its cryptographic details.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Live Telemetry Charts -->
+    <section id="telemetry" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-num">04 / Fairness &amp; Timing</div>
+            <h2 class="section-title">Live Telemetry</h2>
+            <p class="section-desc">
+              Crisp client-side SVG telemetry comparing realized PoET block wait intervals to the target cadence and measuring validator win fairness against uniform <code>1/N</code> expectation.
+            </p>
+          </div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">Block Formation Interval (ms)</h3>
+              <div class="chart-legend">
+                <span><span class="legend-dot" style="background: var(--emerald);"></span>Mined wait</span>
+                <span><span class="legend-dash"></span>Target T<sub>target</sub></span>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="chart-intervals" class="chart-surface"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">Validator Block Share &amp; Fairness</h3>
+              <div class="chart-legend">
+                <span><span class="legend-dot" style="background: var(--emerald);"></span>Verified TEE</span>
+                <span><span class="legend-dot" style="background: var(--crimson);"></span>Flagged / Unverified</span>
+                <span><span class="legend-dash"></span>Uniform 1/N</span>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="chart-fairness" class="chart-surface"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Seminar Reference -->
+    <section id="reference" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-num">05 / Seminar Reference</div>
+            <h2 class="section-title">How PoET &amp; Verified Hardware Work</h2>
+            <p class="section-desc">
+              Core concepts from Hyperledger Sawtooth's PoET paper and production confidential-computing deployments.
+            </p>
+          </div>
+        </div>
+
+        <div class="ref-steps">
+          <article class="ref-step">
+            <div class="ref-step-num">STEP 01</div>
+            <h3>How Block Frequency Is Tuned</h3>
+            <p>
+              Each active verified enclave draws an independent exponential timer <code>W = −M · ln(1 − u)</code> where the local mean is scaled as <code>M = N<sub>verified</sub> · T<sub>target</sub></code>. Because the minimum of <code>N</code> identical exponentials has mean <code>M / N</code>, expected block cadence stays locked at <code>T<sub>target</sub></code> as nodes join or leave.
+            </p>
+          </article>
+
+          <article class="ref-step">
+            <div class="ref-step-num">STEP 02</div>
+            <h3>Who Forms the Next Block</h3>
+            <p>
+              The enclave whose timer finishes first seals the block payload inside the TEE and emits a signed <strong>WaitCertificate</strong> bound to <code>previousBlockHash</code>. Peers verify the signature and timer floor, then append the block. Statistical <strong>z-test</strong> and cooldown <strong>c-test</strong> guards detect anomalously lucky validators.
+            </p>
+          </article>
+
+          <article class="ref-step">
+            <div class="ref-step-num">STEP 03</div>
+            <h3>Why Verified Hardware (TEE) Is Mandatory</h3>
+            <p>
+              Without a trusted execution environment (Intel SGX, TDX, AMD SEV-SNP), any CPU could simply lie and claim <code>wait = 0 ms</code>. Remote attestation proves that the unmodified PoET binary (matching <code>MRENCLAVE</code>) generated the wait duration and signed the certificate using a hardware-sealed private key.
+            </p>
+          </article>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">Attack Defenses Summary</h3>
+            <span class="badge">Step 04</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Threat Vector</th>
+                  <th>Defense Mechanism</th>
+                  <th>How PoET Stops It</th>
+                  <th>Residual Trade-off</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Forged wait timer / fake CPU</strong></td>
+                  <td>Remote Attestation + CA Root Key</td>
+                  <td>Bids without a CA-signed quote and approved <code>MRENCLAVE</code> are dropped immediately.</td>
+                  <td>Introduces trust in hardware vendor CA (e.g., Intel/AMD).</td>
+                </tr>
+                <tr>
+                  <td><strong>Replay / pre-computed certificate</strong></td>
+                  <td><code>previousBlockHash</code> binding</td>
+                  <td>Wait timers must commit to the latest tip hash; stale certificates fail verification.</td>
+                  <td>Requires synchronous view of chain head.</td>
+                </tr>
+                <tr>
+                  <td><strong>Post-sealing block tampering</strong></td>
+                  <td>SHA-256 chain + ECDSA signature</td>
+                  <td>Altering any transaction breaks both the block hash and the WaitCertificate digest check.</td>
+                  <td>Detects tampering; recovery relies on fork choice.</td>
+                </tr>
+                <tr>
+                  <td><strong>Compromised TEE (biased RNG)</strong></td>
+                  <td>Sawtooth z-test &amp; c-test</td>
+                  <td>Excess wins raise <code>z = (W − E) / σ</code>; exceeding <code>z &gt; 3.0</code> quarantines the enclave.</td>
+                  <td>Requires ~10+ blocks to detect statistically subtle bias.</td>
+                </tr>
+                <tr>
+                  <td><strong>Sybil hardware acquisition</strong></td>
+                  <td>Capital cost of genuine enclaves</td>
+                  <td>Win probability scales linearly with attested hardware fraction, avoiding energy waste.</td>
+                  <td>51%+ attested hardware ownership enables majority control.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Proof of Elapsed Time Consensus Lab · BCiKV Seminar Project</span>
+      <span class="mono">Pure client-side HTML / CSS / ES6 · Web Crypto ECDSA P-256</span>
+    </div>
+  </footer>
+</body>
+</html>

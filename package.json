@@ -7,7 +7,12 @@
     "crypto-js": "^4.2.0"
   },
   "scripts": {
-    "test": "node index.js"
+    "pow": "node example-pow.js",
+    "pos": "node example-pos.js",
+    "poa": "node example-poa.js",
+    "poet": "node example-poet.js",
+    "simulate": "node simulate-attacks.js",
+    "test": "node --test test/poet.test.js"
   },
   "repository": {
     "type": "git",

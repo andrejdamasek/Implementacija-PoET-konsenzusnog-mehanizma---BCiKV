@@ -1,203 +1,534 @@
-const crypto = require('crypto');
 const SHA256 = require('crypto-js/sha256');
+const {
+    HardwareAuthority,
+    TEEEnclave,
+    verifyWaitCertificate
+} = require('../src/VerifiedHardware.js');
 
 /**
- * Implementation of Proof of Elapsed Time (PoET) consensus
- * with simulated Trusted Execution Environment (TEE / verified hardware).
- *
- * Example of PoET in real world: Hyperledger Sawtooth (Intel SGX)
+ * Proof of Elapsed Time (PoET) consensus engine modeled on Hyperledger Sawtooth:
+ * - ECDSA P-256 TEE hardware attestation via HardwareAuthority
+ * - Exponential wait timer scaled by active verified population (localMean = targetBlockTime * N)
+ * - Cryptographic WaitCertificate verification
+ * - Statistical z-test anomaly detection & quarantine
+ * - Configurable c-test cooldown window
  */
 class ProofOfElapsedTime {
-    constructor(block = null, minWaitMs = 200, maxWaitMs = 2000) {
+    constructor(block = null, options = {}) {
+        const opts = (options && typeof options === 'object') ? options : {};
+
         this.block = block;
-        this.minWaitMs = minWaitMs;
-        this.maxWaitMs = maxWaitMs;
+        this.targetBlockTimeMs = opts.targetBlockTimeMs !== undefined ? opts.targetBlockTimeMs : 5000;
+        this.minWaitMs = opts.minWaitMs !== undefined ? opts.minWaitMs : 500;
+        this.maxWaitMs = opts.maxWaitMs !== undefined ? opts.maxWaitMs : 60000;
+        this.zTestMax = opts.zTestMax !== undefined ? opts.zTestMax : 3.0;
+        this.zTestMinBlocks = opts.zTestMinBlocks !== undefined ? opts.zTestMinBlocks : 10;
+        this.cTestCooldownBlocks = opts.cTestCooldownBlocks !== undefined ? opts.cTestCooldownBlocks : 0;
+        this.hardwareAuthority = opts.hardwareAuthority || new HardwareAuthority();
 
-        // List of all nodes attempting to join the network
-        this.nodes = [];
-
-        // Simulated Hardware Attestation Registry (e.g., Intel Attestation Service)
-        // Maps verified nodeAddress -> { enclaveId, secretKey }
-        this.trustedHardwareRegistry = new Map();
+        // nodeAddress -> { address, enclave, stats }
+        this.nodes = new Map();
+        this.totalRounds = 0;
+        this.lastBlockHeight = 0;
     }
 
     /**
-     * Registers a node in the network.
-     * Only nodes with verified hardware (TEE) receive an enclave ID and secret key.
+     * Registers a node with hardware profile options or legacy boolean verified flag.
      */
-    registerNode(nodeAddress, hasVerifiedHardware = true) {
-        const nodeInfo = {
-            address: nodeAddress,
-            hasVerifiedHardware: hasVerifiedHardware
+    registerNode(nodeAddress, hardwareOptions = {}) {
+        const opts = typeof hardwareOptions === 'boolean'
+            ? { verified: hardwareOptions }
+            : (hardwareOptions || {});
+
+        const verified = opts.verified !== undefined ? Boolean(opts.verified) : true;
+        const enclaveOptions = {
+            nodeAddress,
+            verified,
+            hardwareModel: opts.hardwareModel || (verified ? 'Intel SGX v2' : 'Unverified Commodity CPU'),
+            compromised: Boolean(opts.compromised),
+            timerBiasFactor: opts.timerBiasFactor !== undefined ? opts.timerBiasFactor : 1.0,
+            hardwareAuthority: this.hardwareAuthority
         };
-        this.nodes.push(nodeInfo);
 
-        if (hasVerifiedHardware) {
-            const enclaveId = 'TEE-' + crypto.randomBytes(4).toString('hex').toUpperCase();
-            const secretKey = crypto.randomBytes(32).toString('hex');
-            this.trustedHardwareRegistry.set(nodeAddress, { enclaveId, secretKey });
-            console.log(`[ATTESTED] ${nodeAddress} verified with trusted hardware (${enclaveId})`);
-        } else {
-            console.log(`[UNVERIFIED] ${nodeAddress} does NOT have verified hardware.`);
+        if (opts.enclaveId !== undefined) {
+            enclaveOptions.enclaveId = opts.enclaveId;
         }
+        if (opts.mrenclave !== undefined) {
+            enclaveOptions.mrenclave = opts.mrenclave;
+        }
+        if (Object.prototype.hasOwnProperty.call(opts, 'attestationCertificate')) {
+            enclaveOptions.attestationCertificate = opts.attestationCertificate;
+        }
+
+        const enclave = new TEEEnclave(enclaveOptions);
+        this.nodes.set(nodeAddress, {
+            address: nodeAddress,
+            enclave,
+            stats: {
+                wins: 0,
+                roundsParticipated: 0,
+                lastWonHeight: null,
+                quarantined: false,
+                quarantineReason: null
+            }
+        });
+
+        return enclave;
+    }
+
+    getNode(nodeAddress) {
+        return this.nodes.get(nodeAddress) || null;
+    }
+
+    getEnclave(nodeAddress) {
+        const node = this.nodes.get(nodeAddress);
+        return node ? node.enclave : null;
+    }
+
+    getActiveVerifiedNodes() {
+        const active = [];
+        for (const node of this.nodes.values()) {
+            if (
+                node.enclave.verified &&
+                !node.stats.quarantined &&
+                !this.hardwareAuthority.isRevoked(node.enclave.enclaveId)
+            ) {
+                active.push(node);
+            }
+        }
+        return active;
     }
 
     /**
-     * Checks whether a node possesses verified/attested hardware.
+     * Hyperledger Sawtooth local mean wait time formula:
+     * localMean = targetBlockTimeMs * activeVerifiedCount
+     * so E[min(W_1, ..., W_N)] = targetBlockTimeMs.
      */
-    isTrustedHardware(nodeAddress) {
-        return this.trustedHardwareRegistry.has(nodeAddress);
+    getLocalMeanWaitTime() {
+        const activeCount = this.getActiveVerifiedNodes().length;
+        if (activeCount === 0) {
+            return 0;
+        }
+        return this.targetBlockTimeMs * activeCount;
+    }
+
+    quarantineNode(nodeAddress, reason = 'Flagged by PoET security checks') {
+        const node = this.nodes.get(nodeAddress);
+        if (!node) {
+            return false;
+        }
+        node.stats.quarantined = true;
+        node.stats.quarantineReason = reason;
+        return true;
+    }
+
+    isQuarantined(nodeAddress) {
+        const node = this.nodes.get(nodeAddress);
+        return Boolean(node && node.stats.quarantined);
     }
 
     /**
-     * Generates a random wait time (in ms) inside the simulated TEE.
+     * Evaluates the Sawtooth z-test for a validator:
+     * z = (wins - n*p) / sqrt(n*p*(1 - p)), where p = 1 / activeVerifiedCount.
      */
-    generateRandomWaitTime() {
-        return Math.floor(
-            Math.random() * (this.maxWaitMs - this.minWaitMs + 1) + this.minWaitMs
+    evaluateZTest(validatorAddress) {
+        const node = this.nodes.get(validatorAddress);
+        if (!node) {
+            return {
+                zScore: 0,
+                wins: 0,
+                expectedWins: 0,
+                totalRounds: 0,
+                flagged: false,
+                quarantined: false
+            };
+        }
+
+        const activeCount = this.getActiveVerifiedNodes().length;
+        const wins = node.stats.wins;
+        const totalRounds = node.stats.roundsParticipated;
+        const quarantined = Boolean(node.stats.quarantined);
+
+        // If evaluating an already-quarantined verified node, keep its original pool denominator
+        // when activeCount would otherwise drop to 0 or 1.
+        const effectivePool = (quarantined && node.enclave.verified && !this.hardwareAuthority.isRevoked(node.enclave.enclaveId))
+            ? activeCount + 1
+            : activeCount;
+
+        if (totalRounds === 0 || effectivePool <= 1) {
+            const p = effectivePool === 1 ? 1 : 0;
+            return {
+                zScore: 0,
+                wins,
+                expectedWins: totalRounds * p,
+                totalRounds,
+                flagged: false,
+                quarantined
+            };
+        }
+
+        const p = 1 / effectivePool;
+        const expectedWins = totalRounds * p;
+        const variance = totalRounds * p * (1 - p);
+        const zScore = variance > 0 ? (wins - expectedWins) / Math.sqrt(variance) : 0;
+        const flagged = totalRounds >= this.zTestMinBlocks && zScore > this.zTestMax;
+
+        return {
+            zScore,
+            wins,
+            expectedWins,
+            totalRounds,
+            flagged,
+            quarantined
+        };
+    }
+
+    /**
+     * Evaluates the Sawtooth c-test cooldown window for a validator.
+     */
+    evaluateCTest(validatorAddress, currentBlockHeight) {
+        const node = this.nodes.get(validatorAddress);
+        const lastWonHeight = node ? node.stats.lastWonHeight : null;
+
+        if (this.cTestCooldownBlocks <= 0) {
+            return {
+                passed: true,
+                reason: 'Cooldown check disabled',
+                lastWonHeight,
+                blocksSinceLastWin: lastWonHeight === null ? null : currentBlockHeight - lastWonHeight
+            };
+        }
+
+        if (lastWonHeight === null) {
+            return {
+                passed: true,
+                reason: 'Validator has no prior wins',
+                lastWonHeight: null,
+                blocksSinceLastWin: null
+            };
+        }
+
+        const blocksSinceLastWin = currentBlockHeight - lastWonHeight;
+        const passed = blocksSinceLastWin > this.cTestCooldownBlocks;
+
+        return {
+            passed,
+            reason: passed
+                ? `Cooldown satisfied (${blocksSinceLastWin} > ${this.cTestCooldownBlocks})`
+                : `Validator in cooldown window (${blocksSinceLastWin} <= ${this.cTestCooldownBlocks} blocks since block ${lastWonHeight})`,
+            lastWonHeight,
+            blocksSinceLastWin
+        };
+    }
+
+    /**
+     * Validates a candidate block's WaitCertificate, hash, z-test, and c-test status.
+     */
+    validateCandidateBlock(block, expectedPrevHash, currentBlockHeight) {
+        const certResult = verifyWaitCertificate(
+            block ? block.waitCertificate : null,
+            expectedPrevHash,
+            this.hardwareAuthority,
+            { minWaitMs: this.minWaitMs, maxWaitMs: this.maxWaitMs }
         );
-    }
 
-    /**
-     * Signs a wait certificate payload using the node's hardware enclave secret key.
-     */
-    signPayload(nodeAddress, payload) {
-        const enclave = this.trustedHardwareRegistry.get(nodeAddress);
-        if (!enclave) {
-            throw new Error(`Node ${nodeAddress} does not have verified hardware.`);
+        const validatorAddress = block ? block.validator : null;
+        const validatorMatch = Boolean(
+            block &&
+            block.waitCertificate &&
+            validatorAddress === block.waitCertificate.validatorAddress
+        );
+
+        let hashValid = true;
+        if (block && block.hash) {
+            const hasher = new ProofOfElapsedTime(block, { hardwareAuthority: this.hardwareAuthority });
+            hashValid = block.hash === hasher.calculateHash();
         }
-        return crypto
-            .createHmac('sha256', enclave.secretKey)
-            .update(JSON.stringify(payload))
-            .digest('hex');
+
+        const zResult = this.evaluateZTest(validatorAddress);
+        const zTestPassed = !zResult.quarantined && !zResult.flagged;
+
+        const cResult = this.evaluateCTest(validatorAddress, currentBlockHeight);
+        const cTestPassed = cResult.passed;
+
+        const valid = certResult.valid && validatorMatch && hashValid && zTestPassed && cTestPassed;
+
+        let reason = 'Candidate block passed all PoET validation checks';
+        if (!valid) {
+            if (!certResult.valid) {
+                reason = certResult.reason;
+            } else if (!validatorMatch) {
+                reason = 'Block validator does not match WaitCertificate validatorAddress';
+            } else if (!hashValid) {
+                reason = 'Block hash does not match calculated PoET hash';
+            } else if (!zTestPassed) {
+                reason = zResult.quarantined
+                    ? `Validator ${validatorAddress} is quarantined`
+                    : `Validator ${validatorAddress} failed z-test (z=${zResult.zScore.toFixed(2)} > ${this.zTestMax})`;
+            } else if (!cTestPassed) {
+                reason = cResult.reason;
+            }
+        }
+
+        return {
+            valid,
+            reason,
+            zScore: zResult.zScore,
+            checks: {
+                ...certResult.checks,
+                validatorMatch,
+                hashValid,
+                zTestPassed,
+                cTestPassed
+            }
+        };
     }
 
     /**
-     * Runs one PoET consensus round:
-     * 1. Rejects nodes without verified hardware.
-     * 2. Assigns each verified node a random wait time from its TEE.
-     * 3. Selects the node with the shortest wait time and waits for that duration.
-     * 4. Issues a signed Wait Certificate bound to previousHash.
+     * Runs a single PoET consensus round across all non-quarantined nodes.
+     * Unverified and compromised nodes are allowed to submit bids so rejected
+     * attempts and statistical detections are visibly recorded.
      */
-    async selectWinner(previousHash) {
-        const candidates = [];
+    async runConsensusRound(previousBlockHash, blockDataHash, options = {}) {
+        const simulatedClock = options.simulatedClock !== undefined ? Boolean(options.simulatedClock) : true;
+        const clockScale = options.clockScale !== undefined ? options.clockScale : 1;
+        const currentBlockHeight = options.currentBlockHeight !== undefined
+            ? options.currentBlockHeight
+            : this.lastBlockHeight + 1;
+        const forgedBids = options.forgedBids || {};
+        const elapsedOverrides = options.elapsedOverrides || {};
 
-        for (const node of this.nodes) {
-            if (!this.isTrustedHardware(node.address)) {
-                console.log(`  [REJECTED] ${node.address} excluded (no verified hardware).`);
+        const activeVerified = this.getActiveVerifiedNodes();
+        const localMeanWaitTimeMs = this.getLocalMeanWaitTime();
+        const timerMean = localMeanWaitTimeMs > 0 ? localMeanWaitTimeMs : this.targetBlockTimeMs;
+
+        const bids = [];
+        for (const node of this.nodes.values()) {
+            if (node.stats.quarantined) {
                 continue;
             }
 
-            const waitTime = this.generateRandomWaitTime();
-            candidates.push({
-                validator: node.address,
-                waitTime: waitTime
+            const timerOptions = {
+                minWaitMs: this.minWaitMs,
+                maxWaitMs: this.maxWaitMs
+            };
+
+            if (Object.prototype.hasOwnProperty.call(forgedBids, node.address)) {
+                timerOptions.forgedWaitMs = forgedBids[node.address];
+            } else if (!node.enclave.verified && options.unverifiedForgedWaitMs !== undefined) {
+                timerOptions.forgedWaitMs = options.unverifiedForgedWaitMs;
+            }
+
+            const waitTimer = node.enclave.createWaitTimer(previousBlockHash, timerMean, timerOptions);
+            bids.push({
+                node,
+                validatorAddress: node.address,
+                enclaveId: node.enclave.enclaveId,
+                hardwareModel: node.enclave.hardwareModel,
+                verified: node.enclave.verified,
+                compromised: node.enclave.compromised,
+                waitDurationMs: waitTimer.waitDurationMs,
+                waitTimer
             });
-            console.log(`  [TEE TIMER] ${node.address} assigned wait time: ${waitTime} ms`);
         }
 
-        if (candidates.length === 0) {
-            throw new Error('No nodes with verified hardware available for PoET consensus.');
+        bids.sort((a, b) => a.waitDurationMs - b.waitDurationMs);
+
+        const rejectedBids = [];
+        let winnerBid = null;
+        let winnerCert = null;
+
+        for (const bid of bids) {
+            const elapsedMs = Object.prototype.hasOwnProperty.call(elapsedOverrides, bid.validatorAddress)
+                ? elapsedOverrides[bid.validatorAddress]
+                : bid.waitTimer.waitDurationMs;
+
+            let waitCertificate;
+            try {
+                waitCertificate = bid.node.enclave.createWaitCertificate(
+                    bid.waitTimer,
+                    blockDataHash,
+                    elapsedMs,
+                    {
+                        bypassElapsedCheck: !bid.verified || bid.compromised || elapsedMs < bid.waitTimer.waitDurationMs
+                    }
+                );
+            } catch (err) {
+                rejectedBids.push({
+                    validatorAddress: bid.validatorAddress,
+                    enclaveId: bid.enclaveId,
+                    hardwareModel: bid.hardwareModel,
+                    waitDurationMs: bid.waitDurationMs,
+                    reason: err.message,
+                    checks: null
+                });
+                continue;
+            }
+
+            const certCheck = verifyWaitCertificate(
+                waitCertificate,
+                previousBlockHash,
+                this.hardwareAuthority,
+                { minWaitMs: this.minWaitMs, maxWaitMs: this.maxWaitMs }
+            );
+
+            if (!certCheck.valid) {
+                rejectedBids.push({
+                    validatorAddress: bid.validatorAddress,
+                    enclaveId: bid.enclaveId,
+                    hardwareModel: bid.hardwareModel,
+                    waitDurationMs: bid.waitDurationMs,
+                    reason: certCheck.reason,
+                    checks: certCheck.checks
+                });
+                continue;
+            }
+
+            const cTest = this.evaluateCTest(bid.validatorAddress, currentBlockHeight);
+            if (!cTest.passed) {
+                rejectedBids.push({
+                    validatorAddress: bid.validatorAddress,
+                    enclaveId: bid.enclaveId,
+                    hardwareModel: bid.hardwareModel,
+                    waitDurationMs: bid.waitDurationMs,
+                    reason: cTest.reason,
+                    checks: { ...certCheck.checks, cTestPassed: false }
+                });
+                continue;
+            }
+
+            winnerBid = bid;
+            winnerCert = waitCertificate;
+            break;
         }
 
-        // Node with the shortest elapsed wait time wins the round
-        candidates.sort((a, b) => a.waitTime - b.waitTime);
-        const winner = candidates[0];
+        if (!winnerBid || !winnerCert) {
+            throw new Error('No valid verified-hardware winner available for PoET consensus round');
+        }
 
-        console.log(`  [WAITING] ${winner.validator} waiting ${winner.waitTime} ms...`);
-        await new Promise((resolve) => setTimeout(resolve, winner.waitTime));
+        if (!simulatedClock) {
+            const delayMs = Math.max(0, Math.round(winnerBid.waitDurationMs * clockScale));
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
 
-        const enclave = this.trustedHardwareRegistry.get(winner.validator);
-        const payload = {
-            validator: winner.validator,
-            enclaveId: enclave.enclaveId,
-            previousHash: previousHash,
-            waitTime: winner.waitTime,
-            timestamp: Date.now()
-        };
+        // Update participation & win stats
+        this.totalRounds += 1;
+        this.lastBlockHeight = currentBlockHeight;
 
-        const signature = this.signPayload(winner.validator, payload);
+        for (const node of activeVerified) {
+            node.stats.roundsParticipated += 1;
+        }
+        winnerBid.node.stats.wins += 1;
+        winnerBid.node.stats.lastWonHeight = currentBlockHeight;
+
+        // Evaluate z-test across all registered nodes and quarantine any newly flagged verified node
+        const zScores = {};
+        for (const node of this.nodes.values()) {
+            const zResult = this.evaluateZTest(node.address);
+            if (zResult.flagged && !node.stats.quarantined && node.enclave.verified) {
+                this.quarantineNode(
+                    node.address,
+                    `Z-test anomaly detected: z=${zResult.zScore.toFixed(2)} > ${this.zTestMax} after ${zResult.totalRounds} rounds (${zResult.wins} wins vs ${zResult.expectedWins.toFixed(2)} expected)`
+                );
+                zResult.quarantined = true;
+            }
+            zScores[node.address] = zResult;
+        }
 
         return {
-            validator: winner.validator,
-            waitTime: winner.waitTime,
-            waitCertificate: {
-                payload: payload,
-                signature: signature
-            }
+            winner: {
+                validatorAddress: winnerBid.validatorAddress,
+                enclaveId: winnerBid.enclaveId,
+                hardwareModel: winnerBid.hardwareModel,
+                waitDurationMs: winnerBid.waitDurationMs,
+                compromised: winnerBid.compromised
+            },
+            waitCertificate: winnerCert,
+            allBids: bids.map((b) => ({
+                validatorAddress: b.validatorAddress,
+                enclaveId: b.enclaveId,
+                hardwareModel: b.hardwareModel,
+                verified: b.verified,
+                compromised: b.compromised,
+                waitDurationMs: b.waitDurationMs
+            })),
+            rejectedBids,
+            localMeanWaitTimeMs,
+            effectiveBlockTimeMs: winnerBid.waitDurationMs,
+            zScores
         };
     }
 
     /**
-     * Verifies that a Wait Certificate was produced by verified hardware,
-     * matches the block's metadata and previousHash, and has a valid signature.
-     */
-    verifyWaitCertificate(waitCertificate, expectedPreviousHash, expectedValidator = null, expectedWaitTime = null) {
-        if (!waitCertificate || !waitCertificate.payload || !waitCertificate.signature) {
-            return false;
-        }
-
-        const { validator, enclaveId, previousHash, waitTime } = waitCertificate.payload;
-
-        // 1. Hardware attestation check
-        if (!this.isTrustedHardware(validator)) {
-            return false;
-        }
-
-        const enclave = this.trustedHardwareRegistry.get(validator);
-        if (enclave.enclaveId !== enclaveId) {
-            return false;
-        }
-
-        // 2. Bind check against block and chain
-        if (previousHash !== expectedPreviousHash) {
-            return false;
-        }
-        if (expectedValidator !== null && validator !== expectedValidator) {
-            return false;
-        }
-        if (expectedWaitTime !== null && waitTime !== expectedWaitTime) {
-            return false;
-        }
-
-        // 3. Valid wait time bounds check
-        if (typeof waitTime !== 'number' || waitTime < this.minWaitMs || waitTime > this.maxWaitMs) {
-            return false;
-        }
-
-        // 4. Cryptographic signature verification
-        const expectedSignature = this.signPayload(validator, waitCertificate.payload);
-        const providedBuffer = Buffer.from(waitCertificate.signature, 'hex');
-        const expectedBuffer = Buffer.from(expectedSignature, 'hex');
-
-        if (providedBuffer.length !== expectedBuffer.length) {
-            return false;
-        }
-
-        return crypto.timingSafeEqual(expectedBuffer, providedBuffer);
-    }
-
-    /**
-     * Calculates block hash including PoET validator, waitTime, and waitCertificate.
+     * Calculates the block hash binding previousHash, timestamp, transactions,
+     * validator address, and WaitCertificate signature & waitDurationMs.
      */
     calculateHash() {
+        const cert = (this.block && this.block.waitCertificate) ? this.block.waitCertificate : {};
         return SHA256(
             this.block.previousHash +
             this.block.timestamp +
             JSON.stringify(this.block.transactions) +
-            this.block.validator +
-            this.block.waitTime +
-            JSON.stringify(this.block.waitCertificate)
+            (this.block.validator || '') +
+            (cert.signature || '') +
+            (cert.waitDurationMs !== undefined ? cert.waitDurationMs : '')
         ).toString();
     }
 
     /**
-     * Finalizes the block hash.
+     * Attaches the WaitCertificate metadata and finalizes the block hash.
      */
-    generateBlock() {
+    generateBlock(waitCertificate = null) {
+        if (waitCertificate) {
+            this.block.waitCertificate = waitCertificate;
+            this.block.hardwareModel = waitCertificate.hardwareModel;
+            this.block.waitDurationMs = waitCertificate.waitDurationMs;
+            if (!this.block.validator) {
+                this.block.validator = waitCertificate.validatorAddress;
+            }
+        }
         this.block.hash = this.calculateHash();
-        console.log('Block created by: ' + this.block.validator + ' (wait: ' + this.block.waitTime + ' ms)');
         return this.block;
+    }
+
+    getStats() {
+        const nodes = [];
+        for (const node of this.nodes.values()) {
+            const zTest = this.evaluateZTest(node.address);
+            nodes.push({
+                address: node.address,
+                enclaveId: node.enclave.enclaveId,
+                hardwareModel: node.enclave.hardwareModel,
+                verified: node.enclave.verified,
+                compromised: node.enclave.compromised,
+                revoked: this.hardwareAuthority.isRevoked(node.enclave.enclaveId),
+                ...node.stats,
+                zScore: zTest.zScore,
+                expectedWins: zTest.expectedWins,
+                flagged: zTest.flagged
+            });
+        }
+        return {
+            totalRounds: this.totalRounds,
+            activeVerifiedCount: this.getActiveVerifiedNodes().length,
+            targetBlockTimeMs: this.targetBlockTimeMs,
+            localMeanWaitTimeMs: this.getLocalMeanWaitTime(),
+            nodes
+        };
+    }
+
+    resetStats() {
+        this.totalRounds = 0;
+        this.lastBlockHeight = 0;
+        for (const node of this.nodes.values()) {
+            node.stats = {
+                wins: 0,
+                roundsParticipated: 0,
+                lastWonHeight: null,
+                quarantined: false,
+                quarantineReason: null
+            };
+        }
     }
 }
 

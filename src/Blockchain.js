@@ -6,10 +6,23 @@ const ProofOfStake = require('../consensus/proof-of-stake.js');
 const ProofOfAuthority = require('../consensus/proof-of-authority.js');
 const ProofOfElapsedTime = require('../consensus/proof-of-elapsed-time.js');
 
+const { verifyWaitCertificate } = require('./VerifiedHardware.js');
+
 class Blockchain {
     constructor (consensus, consensusInstance = null) {
         this.consensus = consensus;
-        this.consensusInstance = consensusInstance;
+        if (consensus === 'poet') {
+            if (consensusInstance instanceof ProofOfElapsedTime) {
+                this.poetEngine = consensusInstance;
+            } else if (consensusInstance && typeof consensusInstance === 'object') {
+                this.poetEngine = new ProofOfElapsedTime(null, consensusInstance);
+            } else {
+                this.poetEngine = new ProofOfElapsedTime(null, {});
+            }
+            this.consensusInstance = this.poetEngine;
+        } else {
+            this.consensusInstance = consensusInstance;
+        }
         this.chain = [this.createGenesisBlock()];
         this.pendingTransactions = [];
         this.participants = [];
@@ -52,32 +65,49 @@ class Blockchain {
             this.pendingTransactions = [];
         }
         else if (this.consensus == 'poet') {
-            // In PoET, minerAddress is the winner proof object: { validator, waitTime, waitCertificate }
-            if (
-                !this.consensusInstance ||
-                !minerAddress ||
-                !this.consensusInstance.verifyWaitCertificate(
-                    minerAddress.waitCertificate,
-                    this.getLatestBlock().hash,
-                    minerAddress.validator,
-                    minerAddress.waitTime
-                )
-            ) {
-                console.log("Block rejected: Invalid PoET wait certificate or unverified hardware!");
-                return false;
+            const waitCertificate = (difficulty && typeof difficulty === 'object' && difficulty.waitCertificate)
+                ? difficulty.waitCertificate
+                : difficulty;
+
+            const verification = verifyWaitCertificate(
+                waitCertificate,
+                this.getLatestBlock().hash,
+                this.poetEngine.hardwareAuthority,
+                {
+                    minWaitMs: this.poetEngine.minWaitMs,
+                    maxWaitMs: this.poetEngine.maxWaitMs
+                }
+            );
+
+            if (!verification.valid) {
+                throw new Error(`PoET block rejected: ${verification.reason}`);
             }
 
-            block.validator = minerAddress.validator;
-            block.waitTime = minerAddress.waitTime;
-            block.waitCertificate = minerAddress.waitCertificate;
+            if (waitCertificate.validatorAddress !== minerAddress) {
+                throw new Error(
+                    `PoET block rejected: validator ${minerAddress} does not match certificate validatorAddress ${waitCertificate.validatorAddress}`
+                );
+            }
 
-            let algorithm = new ProofOfElapsedTime(block);
-            block = algorithm.generateBlock();
+            block.validator = minerAddress;
+            block.waitCertificate = waitCertificate;
+            block.hardwareModel = (difficulty && typeof difficulty === 'object' && difficulty.hardwareModel)
+                ? difficulty.hardwareModel
+                : waitCertificate.hardwareModel;
+            block.waitDurationMs = (difficulty && typeof difficulty === 'object' && difficulty.waitDurationMs !== undefined)
+                ? difficulty.waitDurationMs
+                : waitCertificate.waitDurationMs;
+
+            let algorithm = new ProofOfElapsedTime(block, {
+                hardwareAuthority: this.poetEngine.hardwareAuthority
+            });
+            block = algorithm.generateBlock(waitCertificate);
             block.block = this.chain.length;
             this.chain.push(block);
             this.pendingTransactions = [
-                new Transaction(null, block.validator, this.miningReward)
+                new Transaction(null, minerAddress, this.miningReward)
             ];
+            return block;
         }
     }
 
@@ -125,21 +155,32 @@ class Blockchain {
                 case 'poa':
                     consensusAlgorithm = new ProofOfAuthority(copiedBlock);
                     break;
-                case 'poet':
-                    consensusAlgorithm = new ProofOfElapsedTime(copiedBlock);
-                    if (
-                        !this.consensusInstance ||
-                        !this.consensusInstance.verifyWaitCertificate(
-                            currentBlock.waitCertificate,
-                            previousBlock.hash,
-                            currentBlock.validator,
-                            currentBlock.waitTime
-                        )
-                    ) {
-                        console.log("Block " + currentBlock.block + " has an invalid PoET certificate or unverified hardware!");
+                case 'poet': {
+                    consensusAlgorithm = new ProofOfElapsedTime(copiedBlock, {
+                        hardwareAuthority: this.poetEngine.hardwareAuthority
+                    });
+                    const certCheck = verifyWaitCertificate(
+                        currentBlock.waitCertificate,
+                        previousBlock.hash,
+                        this.poetEngine.hardwareAuthority,
+                        {
+                            minWaitMs: this.poetEngine.minWaitMs,
+                            maxWaitMs: this.poetEngine.maxWaitMs
+                        }
+                    );
+                    if (!certCheck.valid) {
+                        console.log("Block " + currentBlock.block + " is invalid: " + certCheck.reason);
+                        validChain = false;
+                    } else if (currentBlock.validator !== currentBlock.waitCertificate.validatorAddress) {
+                        console.log(
+                            "Block " + currentBlock.block + " is invalid: validator " +
+                            currentBlock.validator + " does not match certificate validatorAddress " +
+                            currentBlock.waitCertificate.validatorAddress
+                        );
                         validChain = false;
                     }
-                    break;    
+                    break;
+                }
             } 
 
             if(currentBlock.hash !== consensusAlgorithm.calculateHash()) {
@@ -154,6 +195,7 @@ class Blockchain {
         if(validChain){
             console.log("Blockchain is valid.");
         }
+        return validChain;
     }
 
 }
